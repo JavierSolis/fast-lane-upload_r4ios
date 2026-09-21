@@ -14,6 +14,8 @@
 default_platform(:ios)
 
 GIST_ID = "87955c08f778f12ce841dd70f6a744bf"
+# ID numérico de "Renta 4 Perú" en App Store Connect (pe.renta4.app), vía altool --list-apps
+APP_ID = "6778547821"
 # Esta carpeta vive fuera del repo r4-ios (proyecto standalone), así que las
 # rutas al proyecto tienen que ser absolutas. El proyecto usa CocoaPods (corre
 # "[CP] Check Pods Manifest.lock"), así que compilar tiene que apuntar SIEMPRE
@@ -48,6 +50,7 @@ platform :ios do
     UI.user_error!("Falta el parámetro version. Uso: fastlane beta_dev version:0.5.88") unless version
 
     ensure_spaceship_session
+    ensure_version_is_new(version: version, force: options[:force])
     increment_version_number(version_number: version, xcodeproj: XCODEPROJ)
     increment_build_number(xcodeproj: XCODEPROJ)
 
@@ -77,6 +80,7 @@ platform :ios do
     UI.user_error!("Falta el parámetro version. Uso: fastlane beta_pro version:0.5.88") unless version
 
     ensure_spaceship_session
+    ensure_version_is_new(version: version, force: options[:force])
     increment_version_number(version_number: version, xcodeproj: XCODEPROJ)
     increment_build_number(xcodeproj: XCODEPROJ)
 
@@ -127,6 +131,49 @@ platform :ios do
     UI.success("Sesión de App Store Connect vigente — se puede consultar el procesamiento real")
   end
 
+  # Corta antes de tocar el proyecto si la versión pedida no avanza sobre lo que ya
+  # está en App Store Connect. Dos casos distintos, los dos indeseados:
+  #
+  #   - Versión ya subida: Apple la acepta con otro build number, pero casi siempre
+  #     es un número tipeado de memoria en vez del que seguía.
+  #   - Versión menor que la última: además de desordenar el historial, el gist de
+  #     versiones termina publicando un número más bajo que el del día anterior, y
+  #     la app lo lee para exigir la última disponible. Eso no se revierte con git.
+  #
+  # Para el caso legítimo — resubir una versión porque el envío anterior salió mal —
+  # se pasa force:true.
+  private_lane :ensure_version_is_new do |options|
+    version = options[:version]
+
+    if options[:force]
+      UI.important("force:true — se omite el control de versión contra App Store Connect")
+      next
+    end
+
+    builds = Spaceship::ConnectAPI::Build.all(app_id: APP_ID, limit: 200)
+    uploaded = builds.map(&:app_version).compact.uniq
+    next if uploaded.empty?
+
+    escape = "Si es a propósito, repetí el comando agregando force:true"
+
+    if uploaded.include?(version)
+      UI.user_error!("La versión #{version} ya está en App Store Connect. #{escape}")
+    end
+
+    # Comparación numérica, no alfabética: como string, "0.5.9" > "0.5.90".
+    pedida = Gem::Version.new(version) rescue nil
+    ultima = uploaded.filter_map { |v| Gem::Version.new(v) rescue nil }.max
+
+    if pedida && ultima && pedida < ultima
+      UI.user_error!(
+        "La versión #{version} es MENOR que la última subida (#{ultima}).\n" \
+        "Publicarla haría retroceder la versión que la app exige a los testers. #{escape}"
+      )
+    end
+
+    UI.success("Versión #{version} libre — la última en App Store Connect es #{ultima}")
+  end
+
   # Sin API Key, upload_to_testflight con Application Specific Password NO puede
   # asignar el build a un grupo (eso exige API Key sí o sí, según doc de Fastlane):
   # sube el binario y avisa que el alta al grupo queda manual, por esta vez.
@@ -148,7 +195,7 @@ platform :ios do
       # ni de permisos, y no afecta a esta espera, que consulta sin esa relación.
       upload_to_testflight(
         username: ENV["APPLE_ID"],
-        apple_id: "6778547821", # ID numérico de "Renta 4 Perú" en App Store Connect (pe.renta4.app), vía altool --list-apps
+        apple_id: APP_ID,
         skip_waiting_for_build_processing: false
       )
 

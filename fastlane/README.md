@@ -15,14 +15,6 @@ For _fastlane_ installation instructions, see [Installing _fastlane_](https://do
 
 ## iOS
 
-### ios test_gist
-
-```sh
-[bundle exec] fastlane ios test_gist
-```
-
-TEMPORAL — solo para probar el fix de update_version_gist, se borra después
-
 ### ios beta_dev
 
 ```sh
