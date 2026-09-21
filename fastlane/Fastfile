@@ -5,9 +5,11 @@
 # de TestFlight correspondiente. Al terminar, actualiza el gist que la app
 # consulta para forzar el uso de la última versión disponible.
 #
-# Uso:
-#   fastlane beta_dev version:0.5.88
-#   fastlane beta_pro version:0.5.88
+# Uso — el último número de la versión marca el canal, par para Dev e impar para PRO:
+#   fastlane beta_dev version:0.5.92
+#   fastlane beta_pro version:0.5.93
+#
+# Agregar force:true omite los controles de versión, para resubir a propósito.
 #
 # Requiere GITHUB_GIST_TOKEN (scope "gist") como variable de entorno — ver .env.example.
 
@@ -50,7 +52,7 @@ platform :ios do
     UI.user_error!("Falta el parámetro version. Uso: fastlane beta_dev version:0.5.88") unless version
 
     ensure_spaceship_session
-    ensure_version_is_new(version: version, force: options[:force])
+    ensure_version_is_valid(version: version, channel: :dev, force: options[:force])
     increment_version_number(version_number: version, xcodeproj: XCODEPROJ)
     increment_build_number(xcodeproj: XCODEPROJ)
 
@@ -80,7 +82,7 @@ platform :ios do
     UI.user_error!("Falta el parámetro version. Uso: fastlane beta_pro version:0.5.88") unless version
 
     ensure_spaceship_session
-    ensure_version_is_new(version: version, force: options[:force])
+    ensure_version_is_valid(version: version, channel: :pro, force: options[:force])
     increment_version_number(version_number: version, xcodeproj: XCODEPROJ)
     increment_build_number(xcodeproj: XCODEPROJ)
 
@@ -131,9 +133,16 @@ platform :ios do
     UI.success("Sesión de App Store Connect vigente — se puede consultar el procesamiento real")
   end
 
-  # Corta antes de tocar el proyecto si la versión pedida no avanza sobre lo que ya
-  # está en App Store Connect. Dos casos distintos, los dos indeseados:
+  # Controles sobre la versión pedida, antes de tocar el proyecto. Van de lo barato
+  # a lo caro: primero la paridad, que es aritmética local, y recién después la
+  # consulta a App Store Connect.
   #
+  # Paridad — el último número distingue el canal: par para Dev, impar para PRO. Sin
+  # esta regla las dos líneas comparten numeración y deja de poder leerse de qué
+  # canal salió una versión con solo mirarla; el gist publica ambas a la vez, así que
+  # un número repetido entre canales vuelve ambiguo qué le toca a cada grupo.
+  #
+  # Novedad — dos casos, los dos indeseados:
   #   - Versión ya subida: Apple la acepta con otro build number, pero casi siempre
   #     es un número tipeado de memoria en vez del que seguía.
   #   - Versión menor que la última: además de desordenar el historial, el gist de
@@ -141,13 +150,27 @@ platform :ios do
   #     la app lo lee para exigir la última disponible. Eso no se revierte con git.
   #
   # Para el caso legítimo — resubir una versión porque el envío anterior salió mal —
-  # se pasa force:true.
-  private_lane :ensure_version_is_new do |options|
+  # se pasa force:true, que omite TODOS estos controles.
+  private_lane :ensure_version_is_valid do |options|
     version = options[:version]
+    channel = options[:channel]
 
     if options[:force]
-      UI.important("force:true — se omite el control de versión contra App Store Connect")
+      UI.important("force:true — se omiten los controles de versión (paridad y novedad)")
       next
+    end
+
+    unless version =~ /\A\d+\.\d+\.\d+\z/
+      UI.user_error!("Versión mal formada: \"#{version}\". Se esperan tres números, X.Y.Z")
+    end
+
+    patch = version.split(".").last.to_i
+    if channel == :dev && patch.odd?
+      UI.user_error!("#{version} termina en impar y los builds Dev van con último número PAR. " \
+        "Probá #{version.sub(/\d+\z/, (patch + 1).to_s)}")
+    elsif channel == :pro && patch.even?
+      UI.user_error!("#{version} termina en par y los builds PRO van con último número IMPAR. " \
+        "Probá #{version.sub(/\d+\z/, (patch + 1).to_s)}")
     end
 
     builds = Spaceship::ConnectAPI::Build.all(app_id: APP_ID, limit: 200)
