@@ -1,0 +1,13 @@
+# Credenciales: Apple ID, Application Specific Password, token de gist.
+# Nunca al historial — la plantilla versionada es fastlane/.env.example
+.env
+
+# Dependencias instaladas por bundler
+vendor/bundle/
+
+# Artefactos de build: los regenera cada corrida del lane, pesan MB
+*.ipa
+*.dSYM.zip
+fastlane/report.xml
+fastlane/test_output/
+fastlane/screenshots/

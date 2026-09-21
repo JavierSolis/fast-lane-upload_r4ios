@@ -1,0 +1,137 @@
+# Fastfile — r4-ios
+#
+# Pipeline manual, fase 1: se corre a demanda desde terminal, sin CI externo.
+# Cada lane compila un esquema del proyecto (Dev o PRO) y sube el build al grupo
+# de TestFlight correspondiente. Al terminar, actualiza el gist que la app
+# consulta para forzar el uso de la última versión disponible.
+#
+# Uso:
+#   fastlane beta_dev version:0.5.88
+#   fastlane beta_pro version:0.5.88
+#
+# Requiere GITHUB_GIST_TOKEN (scope "gist") como variable de entorno — ver .env.example.
+
+default_platform(:ios)
+
+GIST_ID = "87955c08f778f12ce841dd70f6a744bf"
+# Esta carpeta vive fuera del repo r4-ios (proyecto standalone), así que las
+# rutas al proyecto tienen que ser absolutas. El proyecto usa CocoaPods (corre
+# "[CP] Check Pods Manifest.lock"), así que compilar tiene que apuntar SIEMPRE
+# al .xcworkspace — contra el .xcodeproj pelado, Capacitor y el resto de los
+# Pods no se resuelven (ya falló una vez así: "unable to resolve module
+# dependency: Capacitor"). El .xcodeproj sigue siendo necesario para el bump
+# de versión/build, que opera sobre el proyecto, no sobre el workspace.
+XCODEPROJ = "/Users/javiersolisflores/Documents/proyectos/r4-mobile-suite/apps/r4-ios/r4-ios.xcodeproj"
+XCWORKSPACE = "/Users/javiersolisflores/Documents/proyectos/r4-mobile-suite/apps/r4-ios/r4-ios.xcworkspace"
+
+platform :ios do
+  before_all do
+    # Autenticación contra App Store Connect para upload_to_testflight, sin 2FA
+    # interactivo en cada corrida. Es DISTINTA del certificado de firma de código:
+    # esta es una API Key de App Store Connect (.p8 + Key ID + Issuer ID). Mientras
+    # no exista, se usa Apple ID + Application Specific Password como fallback —
+    # ver upload_build más abajo.
+    if ENV["ASC_KEY_ID"] && !ENV["ASC_KEY_ID"].empty?
+      app_store_connect_api_key(
+        key_id: ENV["ASC_KEY_ID"],
+        issuer_id: ENV["ASC_ISSUER_ID"],
+        key_filepath: ENV["ASC_KEY_PATH"],
+        duration: 1200,
+        in_house: false
+      )
+    end
+  end
+
+  desc "Compila r4-ios (Dev) y sube a TestFlight, grupo Dev Interno"
+  lane :beta_dev do |options|
+    version = options[:version]
+    UI.user_error!("Falta el parámetro version. Uso: fastlane beta_dev version:0.5.88") unless version
+
+    increment_version_number(version_number: version, xcodeproj: XCODEPROJ)
+    increment_build_number(xcodeproj: XCODEPROJ)
+
+    # Firma manual (no "Automatically manage signing") — sin este mapeo explícito,
+    # gym no sabe qué provisioning profile usar al exportar el .ipa y falla con
+    # "requires a provisioning profile". Profile real, leído del último archive:
+    # "Renta4 Distribucion Profile" para el bundle pe.renta4.app.
+    build_app(
+      workspace: XCWORKSPACE,
+      scheme: "r4-ios",
+      export_method: "app-store",
+      export_options: {
+        signingStyle: "manual",
+        provisioningProfiles: {
+          "pe.renta4.app" => "Renta4 Distribucion Profile"
+        }
+      }
+    )
+    upload_build(group: "Dev Interno")
+
+    update_version_gist(key: "dev", version: version)
+  end
+
+  desc "Compila r4-ios-PRO y sube a TestFlight, grupo Qa-PRO"
+  lane :beta_pro do |options|
+    version = options[:version]
+    UI.user_error!("Falta el parámetro version. Uso: fastlane beta_pro version:0.5.88") unless version
+
+    increment_version_number(version_number: version, xcodeproj: XCODEPROJ)
+    increment_build_number(xcodeproj: XCODEPROJ)
+
+    build_app(workspace: XCWORKSPACE, scheme: "r4-ios-PRO", export_method: "app-store")
+    upload_build(group: "Qa-PRO")
+
+    update_version_gist(key: "pro", version: version)
+  end
+
+  # Sin API Key, upload_to_testflight con Application Specific Password NO puede
+  # asignar el build a un grupo (eso exige API Key sí o sí, según doc de Fastlane):
+  # sube el binario y avisa que el alta al grupo queda manual, por esta vez.
+  private_lane :upload_build do |options|
+    if ENV["ASC_KEY_ID"] && !ENV["ASC_KEY_ID"].empty?
+      upload_to_testflight(groups: [options[:group]])
+    else
+      UI.important("Sin API Key de App Store Connect: el build sube, pero asignarlo " \
+        "al grupo \"#{options[:group]}\" hay que hacerlo a mano en App Store Connect → " \
+        "TestFlight → Compilaciones.")
+      upload_to_testflight(
+        username: ENV["APPLE_ID"],
+        apple_id: "6778547821", # ID numérico de "Renta 4 Perú" en App Store Connect (pe.renta4.app), vía altool --list-apps
+        skip_waiting_for_build_processing: true
+      )
+
+      # Sin API Key, Fastlane no puede esperar el procesamiento real de Apple —
+      # este delay es un estimado, no una confirmación. Sirve para no tener que
+      # quedarse mirando la página mientras se sabe que todavía no va a estar.
+      UI.message("Build subido. Esperando ~2 min antes de avisar (estimado, no confirma el procesamiento real)...")
+      sleep(120)
+      notification(
+        subtitle: "TestFlight — r4-ios",
+        message: "Probablemente ya terminó de procesar el build para \"#{options[:group]}\" — anda a revisar y asignarlo al grupo."
+      )
+    end
+  end
+
+  # El gist guarda un único JSON con las dos llaves (dev/pro) a la vez: se lee el
+  # estado actual antes de escribir para no pisar la llave del otro esquema.
+  private_lane :update_version_gist do |options|
+    current_raw = sh("curl -s https://api.github.com/gists/#{GIST_ID}", log: false)
+    current = JSON.parse(current_raw)
+    content = JSON.parse(current["files"]["version.json"]["content"])
+    content[options[:key]] = options[:version]
+
+    # La action github_api de Fastlane no aplicaba el PATCH (sin error, pero sin
+    # efecto — verificado leyendo el gist después de correrla). Un curl directo,
+    # ya probado a mano, sí funciona: se evita esa action por completo.
+    body = { files: { "version.json" => { content: JSON.pretty_generate(content) } } }
+    tmpfile = "/tmp/gist_patch_#{Time.now.to_i}.json"
+    File.write(tmpfile, JSON.generate(body))
+    sh(
+      "curl -s -X PATCH -H 'Authorization: token #{ENV['GITHUB_GIST_TOKEN']}' " \
+      "-H 'Content-Type: application/json' -d @#{tmpfile} " \
+      "https://api.github.com/gists/#{GIST_ID}",
+      log: false
+    )
+    File.delete(tmpfile)
+  end
+end
