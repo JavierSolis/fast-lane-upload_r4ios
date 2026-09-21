@@ -141,6 +141,11 @@ platform :ios do
       # estado del build, así que acá se espera el procesamiento REAL de Apple en
       # vez de estimar un tiempo fijo: cuando este paso termina, el build está
       # efectivamente listo para asignar al grupo.
+      #
+      # Ojo si alguna vez se depura esto a mano: "fastlane pilot builds" revienta
+      # con "'betaBuildMetrics' is not a valid relationship name" — Apple sacó esa
+      # relación de su API y pilot la sigue pidiendo. NO es un problema de sesión
+      # ni de permisos, y no afecta a esta espera, que consulta sin esa relación.
       upload_to_testflight(
         username: ENV["APPLE_ID"],
         apple_id: "6778547821", # ID numérico de "Renta 4 Perú" en App Store Connect (pe.renta4.app), vía altool --list-apps
