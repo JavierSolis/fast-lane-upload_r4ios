@@ -47,6 +47,7 @@ platform :ios do
     version = options[:version]
     UI.user_error!("Falta el parámetro version. Uso: fastlane beta_dev version:0.5.88") unless version
 
+    ensure_spaceship_session
     increment_version_number(version_number: version, xcodeproj: XCODEPROJ)
     increment_build_number(xcodeproj: XCODEPROJ)
 
@@ -75,6 +76,7 @@ platform :ios do
     version = options[:version]
     UI.user_error!("Falta el parámetro version. Uso: fastlane beta_pro version:0.5.88") unless version
 
+    ensure_spaceship_session
     increment_version_number(version_number: version, xcodeproj: XCODEPROJ)
     increment_build_number(xcodeproj: XCODEPROJ)
 
@@ -82,6 +84,47 @@ platform :ios do
     upload_build(group: "Qa-PRO")
 
     update_version_gist(key: "pro", version: version)
+  end
+
+  # Con Apple ID + Application Specific Password, Apple permite subir el binario y
+  # nada más: preguntar si un build terminó de procesar queda bloqueado. La sesión
+  # que crea "fastlane spaceauth" (login real con 2FA) sí habilita esa consulta, y
+  # spaceship la reusa desde ~/.fastlane/spaceship mientras siga vigente — entre un
+  # día y un mes, según cuándo la caduque Apple.
+  #
+  # Se chequea ANTES de compilar a propósito. Si la sesión venció, enterarse acá
+  # cuesta segundos; enterarse recién al final deja el binario ya subido y el lane
+  # cortado a mitad de camino, después de varios minutos de build.
+  private_lane :ensure_spaceship_session do
+    # Con API Key el problema no existe: autentica sola y consulta sin restricciones.
+    next if ENV["ASC_KEY_ID"] && !ENV["ASC_KEY_ID"].empty?
+
+    apple_id = ENV["APPLE_ID"]
+    UI.user_error!("Falta APPLE_ID en fastlane/.env — ver .env.example") if apple_id.to_s.empty?
+
+    # Sin cookie en disco ni FASTLANE_SESSION, spaceship abriría un 2FA interactivo.
+    # Se corta antes con un mensaje que dice qué correr, en vez de dejar el lane
+    # esperando un código en medio de la salida de compilación.
+    cookie = File.expand_path("~/.fastlane/spaceship/#{apple_id}/cookie")
+    if ENV["FASTLANE_SESSION"].to_s.empty? && !File.exist?(cookie)
+      UI.user_error!(
+        "No hay sesión de App Store Connect todavía. Creala una vez con:\n\n" \
+        "    bundle exec fastlane spaceauth -u #{apple_id}\n\n" \
+        "Te va a pedir el código 2FA. Después volvé a correr este lane."
+      )
+    end
+
+    begin
+      Spaceship::Tunes.login(apple_id)
+    rescue StandardError => e
+      UI.user_error!(
+        "La sesión de App Store Connect no sirve (vencida o revocada). Renovala con:\n\n" \
+        "    bundle exec fastlane spaceauth -u #{apple_id}\n\n" \
+        "Detalle: #{e.message}"
+      )
+    end
+
+    UI.success("Sesión de App Store Connect vigente — se puede consultar el procesamiento real")
   end
 
   # Sin API Key, upload_to_testflight con Application Specific Password NO puede
@@ -94,20 +137,19 @@ platform :ios do
       UI.important("Sin API Key de App Store Connect: el build sube, pero asignarlo " \
         "al grupo \"#{options[:group]}\" hay que hacerlo a mano en App Store Connect → " \
         "TestFlight → Compilaciones.")
+      # La sesión de spaceauth (validada al inicio del lane) habilita consultar el
+      # estado del build, así que acá se espera el procesamiento REAL de Apple en
+      # vez de estimar un tiempo fijo: cuando este paso termina, el build está
+      # efectivamente listo para asignar al grupo.
       upload_to_testflight(
         username: ENV["APPLE_ID"],
         apple_id: "6778547821", # ID numérico de "Renta 4 Perú" en App Store Connect (pe.renta4.app), vía altool --list-apps
-        skip_waiting_for_build_processing: true
+        skip_waiting_for_build_processing: false
       )
 
-      # Sin API Key, Fastlane no puede esperar el procesamiento real de Apple —
-      # este delay es un estimado, no una confirmación. Sirve para no tener que
-      # quedarse mirando la página mientras se sabe que todavía no va a estar.
-      UI.message("Build subido. Esperando ~2 min antes de avisar (estimado, no confirma el procesamiento real)...")
-      sleep(120)
       notification(
         subtitle: "TestFlight — r4-ios",
-        message: "Probablemente ya terminó de procesar el build para \"#{options[:group]}\" — anda a revisar y asignarlo al grupo."
+        message: "El build ya terminó de procesar — asignalo al grupo \"#{options[:group]}\" en App Store Connect."
       )
     end
   end
