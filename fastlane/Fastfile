@@ -2,8 +2,11 @@
 #
 # Pipeline manual, fase 1: se corre a demanda desde terminal, sin CI externo.
 # Cada lane compila un esquema del proyecto (Dev o PRO) y sube el build al grupo
-# de TestFlight correspondiente. Al terminar, actualiza el gist que la app
-# consulta para forzar el uso de la última versión disponible.
+# de TestFlight correspondiente. La asignación al grupo y la actualización del
+# snippet de versión mínima quedan aparte, a demanda (ver update_snippet más abajo):
+# el build puede tardar en asignarse al grupo después de subido, y publicar el
+# snippet antes de esa asignación deja a los usuarios exigidos a una versión que
+# todavía no pueden descargar.
 #
 # Uso — el último número de la versión marca el canal, par para Dev e impar para PRO:
 #   fastlane beta_dev version:0.5.92
@@ -11,10 +14,23 @@
 #
 # Agregar force:true omite los controles de versión, para resubir a propósito.
 #
-# Requiere GITHUB_GIST_TOKEN (scope "gist") como variable de entorno — ver .env.example.
+# Una vez asignado el grupo en App Store Connect, actualizar el snippet. Un solo canal:
+#   fastlane update_snippet version:0.5.92
+# Los dos canales a la vez, en una sola escritura (no correr update_snippet dos veces
+# seguidas: el segundo puede leer un estado viejo y pisar al primero):
+#   fastlane update_snippet_both dev:0.5.94 pro:0.5.95
+#
+# Requiere GITLAB_SNIPPET_TOKEN (scope "api") como variable de entorno — ver .env.example.
 
 default_platform(:ios)
 
+# Snippet de GitLab que la app consulta para exigir la última versión: un archivo
+# "versiones" con un JSON { message, dev, pro }. Es un snippet de PROYECTO (dev-sat/r4-config),
+# por eso el id del proyecto va URL-encoded en la API.
+SNIPPET_PROJECT = "dev-sat%2Fr4-config"
+SNIPPET_ID = "6070011"
+SNIPPET_FILE = "versiones"
+# LEGADO: gist de GitHub que la app leía antes del snippet (lanes update_gist*).
 GIST_ID = "87955c08f778f12ce841dd70f6a744bf"
 # ID numérico de "Renta 4 Perú" en App Store Connect (pe.renta4.app), vía altool --list-apps
 APP_ID = "6778547821"
@@ -72,8 +88,6 @@ platform :ios do
       }
     )
     upload_build(group: "Dev Interno")
-
-    update_version_gist(key: "dev", version: version)
   end
 
   desc "Compila r4-ios-PRO y sube a TestFlight, grupo Qa-PRO"
@@ -86,10 +100,101 @@ platform :ios do
     increment_version_number(version_number: version, xcodeproj: XCODEPROJ)
     increment_build_number(xcodeproj: XCODEPROJ)
 
-    build_app(workspace: XCWORKSPACE, scheme: "r4-ios-PRO", export_method: "app-store")
+    # Firma manual (no "Automatically manage signing"), igual que el lane Dev: las
+    # cuatro configuraciones de la app comparten bundle, estilo de firma y profile,
+    # así que PRO exporta con el mismo mapeo. Sin él, gym no sabe qué provisioning
+    # profile usar al exportar el .ipa y falla con "requires a provisioning profile"
+    # recién al final, después de compilar entero.
+    build_app(
+      workspace: XCWORKSPACE,
+      scheme: "r4-ios-PRO",
+      export_method: "app-store",
+      export_options: {
+        signingStyle: "manual",
+        provisioningProfiles: {
+          "pe.renta4.app" => "Renta4 Distribucion Profile"
+        }
+      }
+    )
     upload_build(group: "Qa-PRO")
+  end
 
-    update_version_gist(key: "pro", version: version)
+  desc "Actualiza el snippet de versión mínima — a demanda, recién después de asignar el build al grupo en App Store Connect"
+  lane :update_snippet do |options|
+    version = options[:version]
+    UI.user_error!("Falta el parámetro version. Uso: fastlane update_snippet version:0.5.92") unless version
+    unless version =~ /\A\d+\.\d+\.\d+\z/
+      UI.user_error!("Versión mal formada: \"#{version}\". Se esperan tres números, X.Y.Z")
+    end
+
+    # Misma regla de paridad que ensure_version_is_valid: el último número dice el
+    # canal, así que no hace falta pedirlo aparte y no puede quedar desalineado.
+    patch = version.split(".").last.to_i
+    key = patch.even? ? "dev" : "pro"
+
+    update_version_snippet(changes: { key => version })
+    UI.success("Snippet actualizado — #{key}: #{version}")
+  end
+
+  desc "Actualiza dev y pro del snippet en una sola escritura — para cuando se suben los dos canales juntos"
+  lane :update_snippet_both do |options|
+    dev = options[:dev]
+    pro = options[:pro]
+    unless dev && pro
+      UI.user_error!("Faltan parámetros. Uso: fastlane update_snippet_both dev:0.5.94 pro:0.5.95")
+    end
+
+    { "dev" => dev, "pro" => pro }.each do |key, version|
+      unless version =~ /\A\d+\.\d+\.\d+\z/
+        UI.user_error!("Versión #{key} mal formada: \"#{version}\". Se esperan tres números, X.Y.Z")
+      end
+    end
+
+    # Misma regla de paridad que update_snippet, pero acá el canal lo dice el nombre del
+    # parámetro, así que se valida que cada número caiga en el canal que le toca.
+    UI.user_error!("dev:#{dev} debe terminar en número PAR") unless dev.split(".").last.to_i.even?
+    UI.user_error!("pro:#{pro} debe terminar en número IMPAR") unless pro.split(".").last.to_i.odd?
+
+    update_version_snippet(changes: { "dev" => dev, "pro" => pro })
+    UI.success("Snippet actualizado — dev: #{dev}, pro: #{pro}")
+  end
+
+  # LEGADO — la app ya no lee este gist de GitHub. Se conserva por si se vuelve a usar
+  # GitHub para publicar la versión mínima. Requiere GITHUB_GIST_TOKEN (scope "gist").
+  desc "LEGADO: actualiza el gist de GitHub de versión mínima (la app lee el snippet de GitLab, ver update_snippet)"
+  lane :update_gist do |options|
+    version = options[:version]
+    UI.user_error!("Falta el parámetro version. Uso: fastlane update_gist version:0.5.92") unless version
+    unless version =~ /\A\d+\.\d+\.\d+\z/
+      UI.user_error!("Versión mal formada: \"#{version}\". Se esperan tres números, X.Y.Z")
+    end
+
+    patch = version.split(".").last.to_i
+    key = patch.even? ? "dev" : "pro"
+
+    update_version_gist(changes: { key => version })
+    UI.success("Gist actualizado — #{key}: #{version}")
+  end
+
+  desc "LEGADO: actualiza dev y pro del gist de GitHub en una sola escritura (ver update_snippet_both)"
+  lane :update_gist_both do |options|
+    dev = options[:dev]
+    pro = options[:pro]
+    unless dev && pro
+      UI.user_error!("Faltan parámetros. Uso: fastlane update_gist_both dev:0.5.94 pro:0.5.95")
+    end
+
+    { "dev" => dev, "pro" => pro }.each do |key, version|
+      unless version =~ /\A\d+\.\d+\.\d+\z/
+        UI.user_error!("Versión #{key} mal formada: \"#{version}\". Se esperan tres números, X.Y.Z")
+      end
+    end
+
+    UI.user_error!("dev:#{dev} debe terminar en número PAR") unless dev.split(".").last.to_i.even?
+    UI.user_error!("pro:#{pro} debe terminar en número IMPAR") unless pro.split(".").last.to_i.odd?
+
+    update_version_gist(changes: { "dev" => dev, "pro" => pro })
+    UI.success("Gist actualizado — dev: #{dev}, pro: #{pro}")
   end
 
   # Con Apple ID + Application Specific Password, Apple permite subir el binario y
@@ -229,13 +334,55 @@ platform :ios do
     end
   end
 
-  # El gist guarda un único JSON con las dos llaves (dev/pro) a la vez: se lee el
+  # El snippet guarda un único JSON con las dos llaves (dev/pro) a la vez: se lee el
   # estado actual antes de escribir para no pisar la llave del otro esquema.
+  # Recibe `changes`, un hash { "dev" => "0.5.94", "pro" => "0.5.95" } con una o las
+  # dos llaves: aplicar ambas en UNA sola lectura y UNA sola escritura evita que la
+  # segunda lea un estado viejo y pise a la primera.
+  private_lane :update_version_snippet do |options|
+    token = ENV["GITLAB_SNIPPET_TOKEN"].to_s
+    UI.user_error!("Falta GITLAB_SNIPPET_TOKEN en fastlane/.env — ver .env.example") if token.empty?
+
+    api = "https://gitlab.com/api/v4/projects/#{SNIPPET_PROJECT}/snippets/#{SNIPPET_ID}"
+
+    # Se lee por la API (no por la URL raw de la CDN, que retiene la versión anterior
+    # varios minutos): así el merge parte siempre del contenido vigente.
+    current_raw = sh("curl -s -H 'PRIVATE-TOKEN: #{token}' #{api}/files/main/#{SNIPPET_FILE}/raw", log: false)
+    content = begin
+      JSON.parse(current_raw)
+    rescue JSON::ParserError
+      UI.user_error!("No se pudo leer el snippet (¿token sin scope api o sin acceso?): #{current_raw[0, 200]}")
+    end
+    content.merge!(options[:changes])
+
+    # Editar el snippet reemplaza el archivo entero: se manda el JSON completo ya
+    # fusionado. Un JSON roto acá haría crashear la app al arrancar (la decodifica
+    # sin red de seguridad), por eso se genera con JSON.pretty_generate y no a mano.
+    body = { files: [{ action: "update", file_path: SNIPPET_FILE, content: JSON.pretty_generate(content) }] }
+    tmpfile = "/tmp/snippet_put_#{Time.now.to_i}.json"
+    File.write(tmpfile, JSON.generate(body))
+    response = sh(
+      "curl -s -X PUT -H 'PRIVATE-TOKEN: #{token}' " \
+      "-H 'Content-Type: application/json' -d @#{tmpfile} #{api}",
+      log: false
+    )
+    File.delete(tmpfile)
+
+    # GitLab responde 200 con el snippet o un JSON con "message"/"error": sin este
+    # chequeo, un token vencido pasaría como éxito sin haber cambiado nada.
+    parsed = JSON.parse(response) rescue {}
+    UI.user_error!("GitLab no aplicó el cambio: #{response[0, 300]}") unless parsed["id"]
+  end
+
+  # LEGADO — gist de GitHub, ya no lo lee la app. Mismo patrón que el snippet: lee el
+  # estado actual, fusiona las llaves y escribe el JSON completo en una sola escritura
+  # (el GET de la API tarda unos segundos en reflejar una escritura reciente, así que dos
+  # actualizaciones seguidas se pisarían).
   private_lane :update_version_gist do |options|
     current_raw = sh("curl -s https://api.github.com/gists/#{GIST_ID}", log: false)
     current = JSON.parse(current_raw)
     content = JSON.parse(current["files"]["version.json"]["content"])
-    content[options[:key]] = options[:version]
+    content.merge!(options[:changes])
 
     # La action github_api de Fastlane no aplicaba el PATCH (sin error, pero sin
     # efecto — verificado leyendo el gist después de correrla). Un curl directo,
@@ -250,5 +397,32 @@ platform :ios do
       log: false
     )
     File.delete(tmpfile)
+  end
+
+  desc "Commitea el bump de versión/build de r4-ios en git — a demanda, después de subir Dev, PRO o ambos"
+  lane :commit_version_bump do
+    pbxproj_path = File.join(XCODEPROJ, "project.pbxproj")
+    info_plist_path = File.join(File.dirname(XCODEPROJ), "r4-ios", "Info.plist")
+    repo_root = sh("git -C #{File.dirname(XCODEPROJ)} rev-parse --show-toplevel", log: false).strip
+
+    Dir.chdir(repo_root) do
+      status = sh("git status --porcelain -- #{pbxproj_path} #{info_plist_path}", log: false)
+      if status.strip.empty?
+        UI.important("No hay cambios de versión pendientes para commitear")
+        next
+      end
+
+      # El mensaje se arma leyendo el diff real, no un parámetro: así refleja lo
+      # que efectivamente cambió, sea que se subió Dev solo, PRO solo, o ambos.
+      diff = sh("git diff -- #{pbxproj_path}", log: false)
+      versions = diff.scan(/^\+\s*MARKETING_VERSION = ([\d.]+);/).flatten.uniq.sort
+      labels = versions.map { |v| v.split(".").last.to_i.even? ? "Dev #{v}" : "PRO #{v}" }
+
+      message = labels.empty? ? "chore(ios): bump de versión" : "chore(ios): bump de versión a #{labels.join(", ")}"
+
+      sh("git add #{pbxproj_path} #{info_plist_path}")
+      sh("git commit -m '#{message}'")
+      UI.success("Commit creado: #{message}")
+    end
   end
 end

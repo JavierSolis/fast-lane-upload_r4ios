@@ -31,6 +31,46 @@ Compila r4-ios (Dev) y sube a TestFlight, grupo Dev Interno
 
 Compila r4-ios-PRO y sube a TestFlight, grupo Qa-PRO
 
+### ios update_snippet
+
+```sh
+[bundle exec] fastlane ios update_snippet
+```
+
+Actualiza el snippet de versión mínima — a demanda, recién después de asignar el build al grupo en App Store Connect
+
+### ios update_snippet_both
+
+```sh
+[bundle exec] fastlane ios update_snippet_both
+```
+
+Actualiza dev y pro del snippet en una sola escritura — para cuando se suben los dos canales juntos
+
+### ios update_gist
+
+```sh
+[bundle exec] fastlane ios update_gist
+```
+
+LEGADO: actualiza el gist de GitHub de versión mínima (la app lee el snippet de GitLab, ver update_snippet)
+
+### ios update_gist_both
+
+```sh
+[bundle exec] fastlane ios update_gist_both
+```
+
+LEGADO: actualiza dev y pro del gist de GitHub en una sola escritura (ver update_snippet_both)
+
+### ios commit_version_bump
+
+```sh
+[bundle exec] fastlane ios commit_version_bump
+```
+
+Commitea el bump de versión/build de r4-ios en git — a demanda, después de subir Dev, PRO o ambos
+
 ----
 
 This README.md is auto-generated and will be re-generated every time [_fastlane_](https://fastlane.tools) is run.
