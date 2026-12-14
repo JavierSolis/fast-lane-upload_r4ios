@@ -1,24 +1,39 @@
 # Fastfile — r4-ios
 #
 # Pipeline manual, fase 1: se corre a demanda desde terminal, sin CI externo.
-# Cada lane compila un esquema del proyecto (Dev o PRO) y sube el build al grupo
-# de TestFlight correspondiente. La asignación al grupo y la actualización del
-# snippet de versión mínima quedan aparte, a demanda (ver update_snippet más abajo):
-# el build puede tardar en asignarse al grupo después de subido, y publicar el
-# snippet antes de esa asignación deja a los usuarios exigidos a una versión que
-# todavía no pueden descargar.
+# Cada lane compila un esquema del proyecto (Dev o PRO), sube el build a TestFlight y
+# espera a que Apple lo procese. Nada más: la asignación al grupo y la actualización del
+# snippet de versión mínima son pasos aparte, a demanda, porque a veces el alta al grupo
+# se hace a mano en App Store Connect. La app compara su versión con la del snippet por
+# igualdad estricta: si el build llega a los testers antes de que el snippet diga su
+# versión, el login los bloquea. Por eso el orden es: actualizar el snippet y recién
+# después asignar el build al grupo.
 #
-# Uso — el último número de la versión marca el canal, par para Dev e impar para PRO:
+# Uso — el último número de la versión marca el canal, par para Dev e impar para PRO.
+# Correr un lane a la vez y esperar a que termine antes de lanzar el otro: comparten
+# el mismo proyecto y el mismo .ipa de salida.
 #   fastlane beta_dev version:0.5.92
 #   fastlane beta_pro version:0.5.93
 #
 # Agregar force:true omite los controles de versión, para resubir a propósito.
 #
-# Una vez asignado el grupo en App Store Connect, actualizar el snippet. Un solo canal:
+# wait:false sube y termina sin esperar a que Apple procese el build; la espera se hace
+# después con wait_build. Así el pipeline compila PRO mientras se procesa Dev (compilar
+# los dos a la vez no se puede: comparten proyecto y .ipa). build_var:NOMBRE deja el
+# número de build en $OUTPUT para el paso que espera:
+#   fastlane beta_dev version:0.5.92 wait:false build_var:BUILD_DEV
+#   fastlane wait_build version:0.5.92 build:101
+#
+# Con el build ya procesado, primero actualizar el snippet. Un solo canal:
 #   fastlane update_snippet version:0.5.92
 # Los dos canales a la vez, en una sola escritura (no correr update_snippet dos veces
 # seguidas: el segundo puede leer un estado viejo y pisar al primero):
 #   fastlane update_snippet_both dev:0.5.94 pro:0.5.95
+#
+# Y recién entonces asignar el build al grupo de su canal (la alternativa es hacerlo a
+# mano en App Store Connect). Usa la sesión de Apple ID, sin API Key ni rol de admin:
+#   fastlane assign_build version:0.5.92
+# Si la versión tiene más de un build, build:N elige cuál (por defecto, el más reciente).
 #
 # Requiere GITLAB_SNIPPET_TOKEN (scope "api") como variable de entorno — ver .env.example.
 
@@ -87,7 +102,7 @@ platform :ios do
         }
       }
     )
-    upload_build(group: "Dev Interno")
+    upload_build(group: "Dev Interno", wait: options[:wait], build_var: options[:build_var])
   end
 
   desc "Compila r4-ios-PRO y sube a TestFlight, grupo Qa-PRO"
@@ -116,7 +131,7 @@ platform :ios do
         }
       }
     )
-    upload_build(group: "Qa-PRO")
+    upload_build(group: "Qa-PRO", wait: options[:wait], build_var: options[:build_var])
   end
 
   desc "Actualiza el snippet de versión mínima — a demanda, recién después de asignar el build al grupo en App Store Connect"
@@ -220,7 +235,7 @@ platform :ios do
     if ENV["FASTLANE_SESSION"].to_s.empty? && !File.exist?(cookie)
       UI.user_error!(
         "No hay sesión de App Store Connect todavía. Creala una vez con:\n\n" \
-        "    bundle exec fastlane spaceauth -u #{apple_id}\n\n" \
+        "    #{File.expand_path('../scripts/check_release.sh', __dir__)} --auth\n\n" \
         "Te va a pedir el código 2FA. Después volvé a correr este lane."
       )
     end
@@ -230,7 +245,7 @@ platform :ios do
     rescue StandardError => e
       UI.user_error!(
         "La sesión de App Store Connect no sirve (vencida o revocada). Renovala con:\n\n" \
-        "    bundle exec fastlane spaceauth -u #{apple_id}\n\n" \
+        "    #{File.expand_path('../scripts/check_release.sh', __dir__)} --auth\n\n" \
         "Detalle: #{e.message}"
       )
     end
@@ -304,18 +319,20 @@ platform :ios do
 
   # Sin API Key, upload_to_testflight con Application Specific Password NO puede
   # asignar el build a un grupo (eso exige API Key sí o sí, según doc de Fastlane):
-  # sube el binario y avisa que el alta al grupo queda manual, por esta vez.
+  # solo sube el binario y espera el procesamiento. La asignación al grupo queda
+  # aparte (lane assign_build) o se hace a mano en App Store Connect.
   private_lane :upload_build do |options|
     if ENV["ASC_KEY_ID"] && !ENV["ASC_KEY_ID"].empty?
       upload_to_testflight(groups: [options[:group]])
     else
       UI.important("Sin API Key de App Store Connect: el build sube, pero asignarlo " \
-        "al grupo \"#{options[:group]}\" hay que hacerlo a mano en App Store Connect → " \
-        "TestFlight → Compilaciones.")
-      # La sesión de spaceauth (validada al inicio del lane) habilita consultar el
-      # estado del build, así que acá se espera el procesamiento REAL de Apple en
-      # vez de estimar un tiempo fijo: cuando este paso termina, el build está
-      # efectivamente listo para asignar al grupo.
+        "al grupo \"#{options[:group]}\" queda aparte: lane assign_build, o a mano en " \
+        "App Store Connect → TestFlight → Compilaciones.")
+      # Se sube SIN esperar el procesamiento y la espera se hace aparte, en
+      # wait_for_processing. La espera propia de upload_to_testflight no tolera
+      # cortes de red: si una sola de sus consultas a App Store Connect recibe un
+      # corte TLS ("SSL_connect ... unexpected eof"), el lane entero falla aunque el
+      # binario ya esté subido, y volver a correrlo subiría otro build.
       #
       # Ojo si alguna vez se depura esto a mano: "fastlane pilot builds" revienta
       # con "'betaBuildMetrics' is not a valid relationship name" — Apple sacó esa
@@ -324,14 +341,167 @@ platform :ios do
       upload_to_testflight(
         username: ENV["APPLE_ID"],
         apple_id: APP_ID,
-        skip_waiting_for_build_processing: false
+        skip_waiting_for_build_processing: true
       )
+
+      version = lane_context[SharedValues::VERSION_NUMBER]
+      build = lane_context[SharedValues::BUILD_NUMBER]
+
+      # build_var:NOMBRE deja "NOMBRE=<build>" en $OUTPUT para que un paso posterior
+      # del pipeline (wait_build) espere exactamente este build. Fuera del pipeline
+      # $OUTPUT no existe y no se escribe nada.
+      if options[:build_var] && ENV["OUTPUT"] && !ENV["OUTPUT"].empty?
+        File.open(ENV["OUTPUT"], "a") { |f| f.puts("#{options[:build_var]}=#{build}") }
+      end
+
+      # wait:false termina apenas sube: la espera queda para wait_build, que el
+      # pipeline corre en paralelo con el build del otro canal. Sin el parámetro se
+      # espera acá, como en una corrida a mano.
+      if options[:wait].to_s == "false"
+        UI.success("Build #{version} (#{build}) subido; la espera del procesamiento " \
+          "queda para wait_build version:#{version} build:#{build}")
+        next
+      end
+
+      wait_for_processing(version: version, build: build)
 
       notification(
         subtitle: "TestFlight — r4-ios",
-        message: "El build ya terminó de procesar — asignalo al grupo \"#{options[:group]}\" en App Store Connect."
+        message: "El build ya terminó de procesar — asignalo al grupo \"#{options[:group]}\" (assign_build o App Store Connect)."
       )
     end
+  end
+
+  # Espera a que Apple procese el build ya subido y reintenta ante cortes de red.
+  # spaceship solo reintenta timeouts, 401 y 429 en sus consultas a App Store
+  # Connect; un corte TLS (Faraday::SSLError) o una conexión reseteada le llegan
+  # sin reintento y cortan la espera. Acá esos errores se atrapan y la espera se
+  # retoma: el build ya está subido, así que reintentar solo vuelve a consultar.
+  private_lane :wait_for_processing do |options|
+    # La lista se arma al correr el lane: al leer el Fastfile, Faraday y spaceship
+    # todavía pueden no estar cargados.
+    network_errors = [
+      Faraday::SSLError,
+      Faraday::ConnectionFailed,
+      Faraday::TimeoutError,
+      OpenSSL::SSL::SSLError,
+      Errno::ECONNRESET,
+      EOFError
+    ]
+    max_retries = 10
+    retry_pause = 15
+
+    version = options[:version]
+    build = options[:build]
+    unless version && build
+      UI.user_error!("Falta la versión o el build para esperar el procesamiento " \
+        "(versión: #{version.inspect}, build: #{build.inspect})")
+    end
+
+    failures = 0
+    begin
+      # La sesión de spaceauth (validada al inicio del lane) habilita consultar el
+      # estado del build, así que se espera el procesamiento REAL de Apple en vez
+      # de estimar un tiempo fijo. Se abre en cada intento porque un corte de red
+      # también puede ocurrir durante el login.
+      Spaceship::ConnectAPI.login(ENV["APPLE_ID"])
+      FastlaneCore::BuildWatcher.wait_for_build_processing_to_be_complete(
+        app_id: APP_ID,
+        platform: "ios",
+        app_version: version.to_s,
+        build_version: build.to_s,
+        poll_interval: 10,
+        return_spaceship_testflight_build: false
+      )
+      UI.success("Build #{version} (#{build}) procesado por Apple")
+    rescue *network_errors => e
+      failures += 1
+      if failures > max_retries
+        UI.user_error!("La espera del procesamiento falló #{failures} veces por la red " \
+          "(último error: #{e.class}: #{e.message}). El build #{version} (#{build}) YA " \
+          "está subido: NO volver a correr beta_dev/beta_pro. Revisar con check_release " \
+          "y seguir con update_snippet y assign_build.")
+      end
+      UI.important("Corte de red esperando el procesamiento (#{e.class}: #{e.message}). " \
+        "Reintento #{failures}/#{max_retries} en #{retry_pause} s...")
+      sleep(retry_pause)
+      retry
+    end
+  end
+
+  desc "Espera a que Apple procese un build ya subido, con reintentos ante cortes de red — para cuando beta_dev/beta_pro corrió con wait:false"
+  lane :wait_build do |options|
+    version = options[:version]
+    UI.user_error!("Falta el parámetro version. Uso: fastlane wait_build version:0.5.92 build:101") unless version
+    unless version =~ /\A\d+\.\d+\.\d+\z/
+      UI.user_error!("Versión mal formada: \"#{version}\". Se esperan tres números, X.Y.Z")
+    end
+
+    ensure_spaceship_session
+
+    # Sin build:N se toma el más reciente de esa versión en App Store Connect. Recién
+    # subido, el build puede tardar unos minutos en aparecer en esa lista, así que el
+    # pipeline pasa el número exacto que dejó beta_dev/beta_pro en $OUTPUT.
+    build = options[:build].to_s
+    if build.empty?
+      Spaceship::ConnectAPI.login(ENV["APPLE_ID"])
+      latest = Spaceship::ConnectAPI::Build.all(
+        app_id: APP_ID, version: version, sort: "-uploadedDate", limit: 5
+      ).first
+      UI.user_error!("No encontré la versión #{version} en App Store Connect; pasar build:N") unless latest
+      build = latest.version
+    end
+
+    wait_for_processing(version: version, build: build)
+
+    notification(
+      subtitle: "TestFlight — r4-ios",
+      message: "El build #{version} (#{build}) ya terminó de procesar."
+    )
+  end
+
+  desc "Asigna un build ya procesado al grupo de TestFlight de su canal — a demanda; si el alta se hace a mano en App Store Connect, no se corre"
+  lane :assign_build do |options|
+    version = options[:version]
+    UI.user_error!("Falta el parámetro version. Uso: fastlane assign_build version:0.5.92") unless version
+    unless version =~ /\A\d+\.\d+\.\d+\z/
+      UI.user_error!("Versión mal formada: \"#{version}\". Se esperan tres números, X.Y.Z")
+    end
+
+    # Mismo criterio de paridad que beta_dev y beta_pro: el último número dice el canal,
+    # así que el grupo no se pide aparte y no puede quedar desalineado con la versión.
+    group_name = version.split(".").last.to_i.even? ? "Dev Interno" : "Qa-PRO"
+
+    ensure_spaceship_session
+    # Con API Key la sesión ya está abierta por el token; sin ella, se abre con la cookie
+    # de Apple ID que validó ensure_spaceship_session.
+    unless ENV["ASC_KEY_ID"] && !ENV["ASC_KEY_ID"].empty?
+      Spaceship::ConnectAPI.login(ENV["APPLE_ID"])
+    end
+
+    app = Spaceship::ConnectAPI::App.get(app_id: APP_ID)
+    group = app.get_beta_groups.find { |g| g.name == group_name }
+    UI.user_error!("No existe el grupo de TestFlight \"#{group_name}\"") unless group
+
+    # Sin build:N se toma el más reciente de esa versión. Se busca en App Store Connect y
+    # no en el .ipa local, así el lane sirve aunque la subida haya sido en otra corrida.
+    build = Spaceship::ConnectAPI::Build.all(
+      app_id: APP_ID, version: version, build_number: options[:build],
+      sort: "-uploadedDate", limit: 5
+    ).first
+    UI.user_error!("No encontré la versión #{version} en App Store Connect") unless build
+    unless build.processing_state == "VALID"
+      UI.user_error!("El build #{version} (#{build.version}) sigue en estado #{build.processing_state}: esperar a que Apple termine de procesarlo")
+    end
+
+    # Idempotente: asignar un build que ya está en el grupo no falla. Después se vuelve a
+    # consultar el grupo y, si el build no aparece, se corta con error: un "OK" de la
+    # llamada no alcanza para dar el alta por hecha.
+    build.add_beta_groups(beta_groups: [group])
+    unless group.fetch_builds.any? { |b| b.id == build.id }
+      UI.user_error!("Apple aceptó la asignación pero el build #{version} (#{build.version}) no aparece en \"#{group_name}\"")
+    end
+    UI.success("Build #{version} (#{build.version}) asignado a \"#{group_name}\"")
   end
 
   # El snippet guarda un único JSON con las dos llaves (dev/pro) a la vez: se lee el
@@ -400,7 +570,7 @@ platform :ios do
   end
 
   desc "Commitea el bump de versión/build de r4-ios en git — a demanda, después de subir Dev, PRO o ambos"
-  lane :commit_version_bump do
+  lane :commit_bump do
     pbxproj_path = File.join(XCODEPROJ, "project.pbxproj")
     info_plist_path = File.join(File.dirname(XCODEPROJ), "r4-ios", "Info.plist")
     repo_root = sh("git -C #{File.dirname(XCODEPROJ)} rev-parse --show-toplevel", log: false).strip
@@ -423,6 +593,39 @@ platform :ios do
       sh("git add #{pbxproj_path} #{info_plist_path}")
       sh("git commit -m '#{message}'")
       UI.success("Commit creado: #{message}")
+    end
+  end
+
+  desc "Empuja jsolis-dev y pide a GitLab que cree el MR hacia dev-onp — solo crea; la fusión es manual. Param opcional: title:"
+  lane :push_and_create_mr do |options|
+    repo_root = sh("git -C #{File.dirname(XCODEPROJ)} rev-parse --show-toplevel", log: false).strip
+    source = "jsolis-dev"
+    target = "dev-onp"
+
+    Dir.chdir(repo_root) do
+      branch = sh("git rev-parse --abbrev-ref HEAD", log: false).strip
+      UI.user_error!("Estás en '#{branch}', el MR sale de '#{source}'") unless branch == source
+
+      sh("git fetch origin #{source}", log: false)
+      ahead = sh("git rev-list --count origin/#{source}..#{source}", log: false).strip.to_i
+      # Las opciones de push solo las procesa GitLab si el push trae commits
+      # nuevos; con "Everything up-to-date" se ignoran y no se crea ningún MR.
+      if ahead.zero?
+        UI.user_error!("No hay commits nuevos por empujar: GitLab ignoraría la creación del MR. Haz el commit y vuelve a correr el lane")
+      end
+
+      title = options[:title] || sh("git log -1 --format=%s", log: false).strip
+      title = "Draft: #{title}" unless title.start_with?("Draft:")
+      title = title.gsub(/[\r\n]+/, " ")
+
+      # Sin remove_source_branch, squash ni merge_when_pipeline_succeeds:
+      # el MR solo se crea, no borra ni modifica nada.
+      ok = system("git", "push", "origin", source,
+                  "-o", "merge_request.create",
+                  "-o", "merge_request.target=#{target}",
+                  "-o", "merge_request.title=#{title}")
+      UI.user_error!("El push falló") unless ok
+      UI.success("Push hecho. Revisa el MR #{source} → #{target} en GitLab: '#{title}'")
     end
   end
 end

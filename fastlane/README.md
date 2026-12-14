@@ -63,13 +63,37 @@ LEGADO: actualiza el gist de GitHub de versión mínima (la app lee el snippet d
 
 LEGADO: actualiza dev y pro del gist de GitHub en una sola escritura (ver update_snippet_both)
 
-### ios commit_version_bump
+### ios wait_build
 
 ```sh
-[bundle exec] fastlane ios commit_version_bump
+[bundle exec] fastlane ios wait_build
+```
+
+Espera a que Apple procese un build ya subido, con reintentos ante cortes de red — para cuando beta_dev/beta_pro corrió con wait:false
+
+### ios assign_build
+
+```sh
+[bundle exec] fastlane ios assign_build
+```
+
+Asigna un build ya procesado al grupo de TestFlight de su canal — a demanda; si el alta se hace a mano en App Store Connect, no se corre
+
+### ios commit_bump
+
+```sh
+[bundle exec] fastlane ios commit_bump
 ```
 
 Commitea el bump de versión/build de r4-ios en git — a demanda, después de subir Dev, PRO o ambos
+
+### ios push_and_create_mr
+
+```sh
+[bundle exec] fastlane ios push_and_create_mr
+```
+
+Empuja jsolis-dev y pide a GitLab que cree el MR hacia dev-onp — solo crea; la fusión es manual. Param opcional: title:
 
 ----
 
